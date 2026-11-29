@@ -2,7 +2,12 @@
 
 namespace HexaPackageSmokeTests\LaravelHexaPackageChatgpt;
 
+use hexa_core\Security\Http\OutboundHttpRequest;
+use hexa_core\Security\Http\OutboundHttpResponse;
+use hexa_core\Security\Http\OutboundUrlGuard;
+use hexa_core\Security\Http\SafeOutboundHttpClient;
 use hexa_package_chatgpt\Http\Controllers\ChatGptController;
+use hexa_package_chatgpt\Services\ChatGptService;
 use ReflectionMethod;
 use Tests\TestCase;
 
@@ -40,6 +45,30 @@ class PackageSmokeTest extends TestCase
         }
 
         $this->assertTrue($hasVersion, 'At least one package config file must expose a semantic version.');
+    }
+
+    /** Checks the provider's key probe reaches the guarded HTTP transport with its original request. */
+    public function test_api_key_probe_uses_guarded_openai_request(): void
+    {
+        $requests = [];
+        $this->app->instance(SafeOutboundHttpClient::class, new SafeOutboundHttpClient(
+            new OutboundUrlGuard(static fn (): array => ['93.184.216.34']),
+            static function (OutboundHttpRequest $request) use (&$requests): OutboundHttpResponse {
+                $requests[] = $request;
+
+                return new OutboundHttpResponse(200, [], '{"data":[]}');
+            },
+        ));
+
+        $this->assertTrue(app(ChatGptService::class)->testApiKey('fixture-token')['success']);
+        $this->assertCount(1, $requests);
+        $request = $requests[0];
+        $this->assertSame('GET', $request->method);
+        $this->assertSame('https://api.openai.com/v1/models', $request->target->url);
+        $this->assertSame('Bearer fixture-token', $request->headers['Authorization']);
+        $this->assertArrayNotHasKey('Content-Type', $request->headers);
+        $this->assertSame(\GuzzleHttp\Utils::defaultUserAgent(), $request->headers['User-Agent']);
+        $this->assertSame(10, $request->timeoutSeconds);
     }
 
     public function test_api_key_mask_has_a_fixed_display_length(): void

@@ -7,13 +7,48 @@ use hexa_core\AI\Contracts\AiTransactionRecorder;
 use hexa_core\AI\Contracts\ArticleSearchOptimizer;
 use hexa_core\Models\Setting;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Http;
+use GuzzleHttp\Psr7\Response as PsrResponse;
+use GuzzleHttp\Utils;
+use hexa_core\Security\Http\SafeOutboundHttpClient;
+use Illuminate\Http\Client\Response;
 
 class ChatGptService
 {
     private const MODEL_CACHE_KEY = 'chatgpt:available-models';
 
     private const MODEL_STATE_SETTING_KEY = 'chatgpt_available_models_state';
+
+    /**
+     * Sends OpenAI requests through Core and exposes the usual response methods.
+     *
+     * @param array<string, mixed>|null $payload
+     */
+    private function providerRequest(string $method, string $path, ?string $key, int $timeout, ?array $payload = null): Response
+    {
+        // Summary: Execute model and completion requests through the guarded client.
+        // Issue: Direct Laravel calls did not apply Core's destination policy.
+        // Solution: Send the same provider data through Core and preserve status and JSON access.
+        // Test: test_api_key_probe_uses_guarded_openai_request.
+        $headers = [
+            'Authorization' => 'Bearer '.$key,
+            'User-Agent' => Utils::defaultUserAgent(),
+        ];
+        if ($payload !== null) {
+            $headers['Content-Type'] = 'application/json';
+        }
+
+        $response = app(SafeOutboundHttpClient::class)->request($method, 'https://api.openai.com/v1'.$path, [
+            'headers' => $headers,
+            'body' => $payload === null ? null : json_encode($payload, JSON_THROW_ON_ERROR),
+            'timeout' => $timeout,
+            'long_running' => $timeout > 60,
+            'max_request_bytes' => 80 * 1024 * 1024,
+            'max_bytes' => 16 * 1024 * 1024,
+            'max_redirects' => 5,
+        ]);
+
+        return new Response(new PsrResponse($response->status, $response->headers, $response->body));
+    }
 
     private function getApiKey(): ?string
     {
@@ -83,9 +118,7 @@ class ChatGptService
         }
 
         try {
-            $response = Http::withHeaders(['Authorization' => 'Bearer '.$this->getApiKey()])
-                ->timeout(20)
-                ->get('https://api.openai.com/v1/models');
+            $response = $this->providerRequest('GET', '/models', $this->getApiKey(), 20);
 
             if (! $response->successful()) {
                 $message = $response->json('error.message')
@@ -139,9 +172,7 @@ class ChatGptService
         }
 
         try {
-            $response = Http::withHeaders(['Authorization' => "Bearer {$key}"])
-                ->timeout(10)
-                ->get('https://api.openai.com/v1/models');
+            $response = $this->providerRequest('GET', '/models', $key, 10);
 
             if ($response->successful()) {
                 return ['success' => true, 'message' => 'OpenAI API key is valid.'];
@@ -189,17 +220,15 @@ class ChatGptService
         ]);
 
         try {
-            $response = Http::withHeaders(['Authorization' => "Bearer {$key}"])
-                ->timeout(120)
-                ->post('https://api.openai.com/v1/chat/completions', [
-                    'model' => $model,
-                    'messages' => [
-                        ['role' => 'system', 'content' => $systemPrompt],
-                        ['role' => 'user', 'content' => $userMessage],
-                    ],
-                    'temperature' => $temperature,
-                    'max_tokens' => $maxTokens,
-                ]);
+            $response = $this->providerRequest('POST', '/chat/completions', $key, 120, [
+                'model' => $model,
+                'messages' => [
+                    ['role' => 'system', 'content' => $systemPrompt],
+                    ['role' => 'user', 'content' => $userMessage],
+                ],
+                'temperature' => $temperature,
+                'max_tokens' => $maxTokens,
+            ]);
 
             if ($response->successful()) {
                 $data = $response->json();
